@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+from viewer.replay import open_viewer, read_match, read_side, serve
+
+ROOT = Path(__file__).resolve().parent
+PLANT = ROOT / "plant"
+
+
+def prepare(output):
+    """Export only the public application, including when the working tree has local saves."""
+    output = output.absolute()
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise ValueError("Нужна новая или пустая папка назначения")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    names = json.loads((ROOT / "viewer/plant-files.json").read_text())
+    with tempfile.TemporaryDirectory(dir=output.parent) as work:
+        stage = Path(work) / "competition"
+        manifests = []
+        for side in ("left", "right"):
+            files = {}
+            for name in names:
+                source = PLANT / name
+                if PLANT not in source.resolve().parents or source.is_symlink() or not source.is_file():
+                    raise ValueError(f"Недоступен файл завода: {name}")
+                target = stage / side / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+                target.chmod(0o755 if name == "run.sh" else 0o644)
+                files[name] = hashlib.sha256(target.read_bytes()).hexdigest()
+            for p in [*(stage / side).rglob("*"), stage / side]:
+                os.utime(p, (1704067200, 1704067200))
+            manifests.append(files)
+        if manifests[0] != manifests[1]:
+            raise ValueError("Во время копирования изменился исходный завод")
+        checksum = hashlib.sha256(json.dumps(manifests[0], sort_keys=True).encode()).hexdigest()
+        manifest = {"format": "trianglebench.export/1", "sha256": checksum, "files": manifests[0]}
+        (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        stage.rename(output)
+    print(output / "left", output / "right", "SHA-256 " + checksum, sep="\n")
+
+
+def practice_side(label, seed):
+    """Run the bundled plant in a fresh process using the public, autonomous input generator."""
+    ticks = 120
+    conditions = {"scenario": "normal", "seed": seed, "robots": 6, "load": 1}
+    request = {"init": conditions, "program": [{"advance": ticks}], "frames": 1}
+    with tempfile.TemporaryDirectory() as tmp:
+        run = subprocess.run(
+            [sys.executable, "-EBs", str(PLANT / "plant_cli.py"), "batch", "--db", str(Path(tmp) / "plant.sqlite")],
+            input=json.dumps(request), text=True, stdout=subprocess.PIPE, check=True
+        )
+    frames = json.loads(run.stdout)["frames"]
+    if [frame["tick"] for frame in frames] != list(range(ticks + 1)):
+        raise ValueError("Неполная запись демонстрационной смены")
+    trial = {
+        "profile": "public-normal", "revision": "shift/2.0", "seed": seed, "ticks": ticks, "restart": None,
+        "inputDigest": hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest(), "frames": frames
+    }
+    return {"name": label, "seed": seed, "trials": {"standard": trial}}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="TriangleBench · публичный завод и просмотр записей")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("setup", help="запустить публичные проверки")
+    export = commands.add_parser("prepare", help="создать две идентичные копии завода")
+    export.add_argument("--output", type=Path, required=True)
+    demo = commands.add_parser("demo", help="показать две записи открытой смены")
+    demo.add_argument("--seed", type=int, default=42)
+    compare = commands.add_parser("compare", help="посмотреть ранее оценённые версии")
+    compare.add_argument("--match", type=Path)
+    compare.add_argument("--left", type=Path)
+    compare.add_argument("--right", type=Path)
+    for cmd in (demo, compare):
+        cmd.add_argument("--port", type=int)
+    args = parser.parse_args()
+    if sys.version_info < (3, 11):
+        parser.error("Нужен Python 3.11+")
+    if args.action == "setup":
+        subprocess.run([sys.executable, "-EBs", "-m", "unittest", "discover", "-s", "tests", "-v"],
+                       cwd=PLANT, check=True)
+        print(f"Python {sys.version.split()[0]} · SQLite {sqlite3.sqlite_version}")
+        return
+    if args.action == "prepare":
+        prepare(args.output)
+        return
+    practice = args.action == "demo"
+    with open_viewer(args.port) as server:
+        if practice:
+            sides = [practice_side("Копия A", args.seed), practice_side("Копия B", args.seed)]
+        elif args.match and not (args.left or args.right):
+            sides = read_match(args.match)
+        elif args.left and args.right and not args.match:
+            sides = [read_side(args.left), read_side(args.right)]
+        else:
+            parser.error("Выбери --match ФАЙЛ или --left ФАЙЛ --right ФАЙЛ")
+        serve(server, sides, practice=practice)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"TriangleBench · {exc}")

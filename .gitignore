@@ -1,0 +1,40 @@
+# Machine-local configuration, credentials and temporary tooling
+.agents/
+.codex/
+.claude/
+.aws/
+.env
+.env.*
+.git-credentials
+*.pem
+*.key
+*.p12
+*.pfx
+.venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+.idea/
+.vscode/
+
+# Working shifts, snapshots and runtime journals
+.local/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.db
+*.db-*
+*.log
+
+# Local trial results, workspaces and operator-only data
+/results/
+/competition/
+/reference/
+/operator/
+/private/
+*.sqlite-shm
+*.sqlite-wal
